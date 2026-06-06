@@ -10,7 +10,7 @@ on:
 
 jobs:
   deploy:
-    runs-on: [self-hosted, dave-l]
+    runs-on: self-hosted
     steps:
       - name: Deploy
         run: /home/dave/srv/run/deploy/deploy.sh
