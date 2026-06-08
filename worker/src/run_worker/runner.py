@@ -1,13 +1,17 @@
-"""Run one job in a throwaway, hardened Docker container.
+"""Warm pool of pre-started, hardened containers + per-job execution.
 
-The container is created (not started), the source is copied in with put_archive,
-then it runs with a wall-clock timeout enforced here (Docker's own timeout
-handling is unreliable). Killed + removed afterwards - never reused.
+On startup the worker pre-creates POOL_SIZE idle containers per language (each
+just `sleep infinity` with the toolchain available). A job acquires one, the
+source is copied in, the code runs via `docker exec` with a wall-clock timeout,
+then the container is killed + removed and a fresh idle one takes its place -
+never reused. Pre-warming keeps container-create off the hot path.
 """
 from __future__ import annotations
 
 import io
+import os
 import tarfile
+import threading
 import time
 from dataclasses import dataclass
 
@@ -17,6 +21,10 @@ from docker.errors import NotFound
 from .languages import LANGUAGES
 
 _client = docker.from_env()
+
+POOL_SIZE = int(os.environ.get("POOL_SIZE_PER_LANG", "2"))
+POOL_LABEL = "run.pool"
+DEFAULT_MEM_MB = 256
 
 
 @dataclass
@@ -39,47 +47,112 @@ def _tar_source(filename: str, source: str) -> bytes:
     return buf.getvalue()
 
 
-def run(language: str, source: str, timeout_ms: int, memory_mb: int) -> Result:
+def _create_idle(language: str):
+    """A locked-down idle container running sleep infinity."""
     spec = LANGUAGES[language]
     container = _client.containers.create(
         spec["image"],
-        command=spec["cmd"],
+        command=["sleep", "infinity"],
         working_dir="/work",
         network_disabled=True,
-        mem_limit=f"{memory_mb}m",
-        memswap_limit=f"{memory_mb}m",
+        mem_limit=f"{DEFAULT_MEM_MB}m",
+        memswap_limit=f"{DEFAULT_MEM_MB}m",
         nano_cpus=1_000_000_000,        # 1 CPU
         pids_limit=128,
         cap_drop=["ALL"],
         security_opt=["no-new-privileges"],
         user="65534:65534",
         tmpfs={"/tmp": "size=64m,mode=1777"},
+        labels={POOL_LABEL: language},
         detach=True,
         tty=False,
     )
+    container.start()
+    return container
+
+
+class Pool:
+    def __init__(self) -> None:
+        self._idle: dict[str, list] = {lang: [] for lang in LANGUAGES}
+        self._lock = threading.Lock()
+
+    def cleanup_stale(self) -> None:
+        """Remove leftover pool containers from a previous worker run."""
+        for c in _client.containers.list(all=True, filters={"label": POOL_LABEL}):
+            try:
+                c.remove(force=True)
+            except NotFound:
+                pass
+
+    def warm(self) -> None:
+        for lang in LANGUAGES:
+            for _ in range(POOL_SIZE):
+                self._idle[lang].append(_create_idle(lang))
+
+    def acquire(self, language: str):
+        with self._lock:
+            if self._idle[language]:
+                return self._idle[language].pop()
+        return _create_idle(language)        # pool drained -> on-demand
+
+    def replace(self, language: str) -> None:
+        try:
+            c = _create_idle(language)
+            with self._lock:
+                self._idle[language].append(c)
+        except Exception:
+            pass
+
+    def drain(self) -> None:
+        with self._lock:
+            for containers in self._idle.values():
+                for c in containers:
+                    try:
+                        c.remove(force=True)
+                    except NotFound:
+                        pass
+            self._idle = {lang: [] for lang in LANGUAGES}
+
+
+def run(pool: Pool, language: str, source: str, timeout_ms: int) -> Result:
+    spec = LANGUAGES[language]
+    container = pool.acquire(language)
+    timed_out = {"v": False}
+
+    def watchdog():
+        timed_out["v"] = True
+        try:
+            container.kill()
+        except Exception:
+            pass
+
     try:
         container.put_archive("/work", _tar_source(spec["filename"], source))
         start = time.monotonic()
-        container.start()
+        timer = threading.Timer(timeout_ms / 1000 + 0.5, watchdog)
+        timer.start()
         try:
-            res = container.wait(timeout=timeout_ms / 1000 + 0.5)
-            exit_code = res.get("StatusCode")
-            status = "done" if exit_code == 0 else "failed"
+            exit_code, (out, err) = container.exec_run(
+                spec["cmd"], user="65534:65534", workdir="/work", demux=True
+            )
         except Exception:
-            # wall-clock timeout: the API client gave up waiting -> kill it
-            try:
-                container.kill()
-            except NotFound:
-                pass
-            exit_code = None
-            status = "timeout"
-        runtime_ms = int((time.monotonic() - start) * 1000)
+            if not timed_out["v"]:
+                raise
+            exit_code, out, err = None, b"", b""
+        finally:
+            timer.cancel()
 
-        stdout = container.logs(stdout=True, stderr=False).decode(errors="replace")
-        stderr = container.logs(stdout=False, stderr=True).decode(errors="replace")
+        runtime_ms = int((time.monotonic() - start) * 1000)
+        if timed_out["v"]:
+            status, exit_code = "timeout", None
+        else:
+            status = "done" if exit_code == 0 else "failed"
+        stdout = (out or b"").decode(errors="replace")
+        stderr = (err or b"").decode(errors="replace")
         return Result(status, exit_code, stdout, stderr, runtime_ms)
     finally:
         try:
             container.remove(force=True)
         except NotFound:
             pass
+        threading.Thread(target=pool.replace, args=(language,), daemon=True).start()

@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Query
 from psycopg.rows import dict_row
 
 from ..db import pool
+from ..metrics import jobs_submitted
 from ..queue import enqueue
 from ..schemas import Job, JobCreate, JobCreated, JobListItem
 
@@ -32,6 +33,7 @@ async def create_job(payload: JobCreate) -> JobCreated:
             row = await cur.fetchone()
 
     await enqueue(str(row["id"]))
+    jobs_submitted.labels(language=payload.language).inc()
     return JobCreated(id=row["id"], status=row["status"])
 
 

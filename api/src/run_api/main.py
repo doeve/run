@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from prometheus_client import make_asgi_app
 
 from .db import close_pool, open_pool, pool
 from .queue import close as close_queue
@@ -22,6 +23,7 @@ app = FastAPI(title="run", description="Code execution sandbox", lifespan=lifesp
 
 app.include_router(jobs.router)
 app.include_router(catalog.router)
+app.mount("/metrics", make_asgi_app())
 
 
 @app.get("/healthz")
